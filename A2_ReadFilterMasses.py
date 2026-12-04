@@ -90,7 +90,20 @@ def add_entry(master_data, filter,  mass, mass_type, sampling_mode, barcode, car
         master_data.iloc[-1, master_data.columns.get_loc('Mass_type')] = mass_type
     
     return master_data
-    
+
+def norm_id(x):
+    # Clean IDs: 2.042650e+05 / 204265.0 -> '204265'; text like 'L32882' unchanged
+    if pd.isna(x):
+        return x
+    s = str(x).strip()
+    try:
+        f = float(s)
+        if f.is_integer():
+            return str(int(f))
+    except ValueError:
+        pass
+    return s
+
 
 # ============================
 # Start processing 
@@ -117,46 +130,74 @@ for idx, site in enumerate(site_details['Site_Code']):
         for filter in mtl_data['AnalysisID_formated']:
             filter_mask_master = master_data['FilterID'] == filter
             filter_mask_mtl = mtl_data['AnalysisID_formated'] == filter
-            
-            # if filter in master_data but mass = nan
-            if master_data.loc[filter_mask_master, 'mass_ug'].isna().any():
-                # two possibilities:
-                # 1. filter is a lab blank
-                # 2. filter mass has not been added 
-               
-                mass = mtl_data.loc[filter_mask_mtl, 'Net_Weight_ug'].values[0]
 
-                # mass_type: keep existing label unless lab blank logic applies
-                mass_type = master_data.loc[filter_mask_master, 'Mass_type'].values[0]
-                 # Copy IDs from MTL files
-                barcode = mtl_data.loc[filter_mask_mtl, 'Filter_Barcode'].values[0]
-                cartid  = mtl_data.loc[filter_mask_mtl, 'CartridgeID'].values[0]
-                lotid   = mtl_data.loc[filter_mask_mtl, 'LotID'].values[0]
-                
-                # for negative data below threshold, label mass as nan, mass_type as 5.
-                if mass < neg_threshold and pd.isna(mass_type):
-                    # for such filters, mass_type is either nan or 5. Example: lab blank
-                    # if nan, label as 5 (invalid measurement)
-                    mass_type = 5
-                    logging.info(f'{filter} net weight too negative, label as invalid (mass_type = 5)') 
-                
-                master_data = add_entry(master_data, filter,  mass, mass_type, sampling_mode, \
-                    barcode, cartid, lotid)
-                
-                
-            # if the filer not in master; 
+            # ---- CASE 1: filter not in master -> add new row ----
             if not filter_mask_master.any():
                 
                 mass = mtl_data.loc[filter_mask_mtl, 'Net_Weight_ug'].values[0]
                 mass_type = np.nan # initialize as nan. will be populated in script B. 
                 
-                # for negative data below threshold, label mass as nan, mass_type as 5.
+                # for negative data below threshold, mass_type = 5
                 if mass < neg_threshold:
                     mass_type = 5
-                    logging.info(f'{filter} net weight too negative, set to nan') 
-                       
+                    logging.info(f'{filter} net weight too negative, label as invalid (mass_type = 5)') 
+                        
                 master_data = add_entry(master_data, filter,  mass, mass_type, sampling_mode, \
-                    mtl_data.loc[filter_mask_mtl, 'Filter_Barcode'].values[0], mtl_data.loc[filter_mask_mtl, 'CartridgeID'].values[0], mtl_data.loc[filter_mask_mtl, 'LotID'].values[0])
+                    norm_id(mtl_data.loc[filter_mask_mtl, 'Filter_Barcode'].values[0]), norm_id(mtl_data.loc[filter_mask_mtl, 'CartridgeID'].values[0]), norm_id(mtl_data.loc[filter_mask_mtl, 'LotID'].values[0]))
+                logging.info(f'{filter} added to master as new entry')
+
+            # ---- CASE 2: filter in master but mass = nan -> fill ----
+            elif master_data.loc[filter_mask_master, 'mass_ug'].isna().any():
+                # two possibilities:
+                # 1. filter is a lab blank
+                # 2. filter mass has not been added 
+                
+                mass = mtl_data.loc[filter_mask_mtl, 'Net_Weight_ug'].values[0]
+
+                # mass_type: keep existing label unless lab blank logic applies
+                mass_type = master_data.loc[filter_mask_master, 'Mass_type'].values[0]
+                # Copy IDs from MTL files
+                barcode = norm_id(mtl_data.loc[filter_mask_mtl, 'Filter_Barcode'].values[0])
+                cartid  = norm_id(mtl_data.loc[filter_mask_mtl, 'CartridgeID'].values[0])
+                lotid   = norm_id(mtl_data.loc[filter_mask_mtl, 'LotID'].values[0])
+                
+                # for negative data below threshold, mass_type = 5
+                if mass < neg_threshold and pd.isna(mass_type):
+                    mass_type = 5
+                    logging.info(f'{filter} net weight too negative, label as invalid (mass_type = 5)') 
+                
+                master_data = add_entry(master_data, filter,  mass, mass_type, sampling_mode, \
+                    barcode, cartid, lotid)
+
+            # ---- CASE 3: filter in master WITH a mass -> compare and correct ----
+            else:
+                new_mass = mtl_data.loc[filter_mask_mtl, 'Net_Weight_ug'].values[0]
+                old_mass = pd.to_numeric(master_data.loc[filter_mask_master, 'mass_ug'], errors='coerce').values[0]
+
+                if pd.notna(new_mass) and abs(old_mass - new_mass) > 0.05:
+                    logging.info(f'{filter} mass_ug: CORRECTED {old_mass} -> {new_mass}')
+                    master_data.loc[filter_mask_master, 'mass_ug'] = new_mass
+
+                    old_type = master_data.loc[filter_mask_master, 'Mass_type'].values[0]
+                    if new_mass < neg_threshold:
+                        master_data.loc[filter_mask_master, 'Mass_type'] = 5
+                        logging.info(f'{filter} corrected mass too negative, Mass_type: {old_type} -> 5')
+                    elif old_type == 5 and old_mass < neg_threshold:
+                        master_data.loc[filter_mask_master, 'Mass_type'] = np.nan  # let script B relabel
+                        logging.info(f'{filter} Mass_type: 5 -> nan (corrected mass no longer negative)')
+
+                for col in ['Filter_Barcode', 'CartridgeID', 'LotID']:
+                    new_val = norm_id(mtl_data.loc[filter_mask_mtl, col].values[0])
+                    old_val = norm_id(master_data.loc[filter_mask_master, col].values[0])
+                    if pd.notna(new_val) and old_val != new_val:
+                        if pd.isna(old_val):
+                            logging.info(f'{filter} {col}: filled (was blank) -> {new_val}')
+                        else:
+                            logging.info(f'{filter} {col}: CORRECTED {old_val} -> {new_val}')
+                        master_data.loc[filter_mask_master, col] = new_val
+
+
+
         # Sort the master data by FilterID and reset index
         master_data = master_data.sort_values(by="FilterID").reset_index(drop=True)
         # Write file 
