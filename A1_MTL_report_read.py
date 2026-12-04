@@ -80,24 +80,27 @@ def find_lot_cart(filter_IDs, Sum_lots):
             
     return site_lotIDs, site_cartridgeIDs
 
-def check_and_fill(existing_table, var, idx_massfile, new_value, filterID, replace_warning):
-    old_value = existing_table.at[idx_massfile, var]
+def update_if_changed(table, var, idx, new_value, filterID):
+    old_value = table.at[idx, var]
+    # never overwrite real data with empty/placeholder values
+    if pd.isna(new_value) or new_value in ['U', 'Unknown']:
+        return table
+    if isinstance(new_value, (int, float, np.number)) and not pd.isna(old_value):
+        try:
+            changed = not np.isclose(float(old_value), float(new_value), atol=1e-6)
+        except ValueError:
+            changed = True
+    else:
+        changed = pd.isna(old_value) or str(old_value).strip() != str(new_value).strip()
+    if changed:
+        if pd.isna(old_value):
+            logging.info(f'{filterID} {var}: filled (was blank) -> {new_value}')
+        else:
+            logging.info(f'{filterID} {var}: CORRECTED {old_value} -> {new_value}')
+        table.at[idx, var] = new_value
+    return table
 
-    # If new_value is numeric (int or float)
-    if isinstance(new_value, (int, float)):
-        if not np.isnan(new_value) and old_value != new_value:
-            existing_table.at[idx_massfile, var] = new_value
-            if replace_warning == 1:
-                logging.info(f'{filterID} {var} old value {old_value} replaced with {new_value}')
-    
-    else:  # Assume it's a string or object
-        # Don't update if old value is already informative (i.e., not 'U' or NaN)
-        if pd.isna(old_value) or old_value in ['U', '1', 'Unknown']:
-            existing_table.at[idx_massfile, var] = new_value
-            if replace_warning == 1:
-                logging.info(f'{filterID} {var} old value {old_value} replaced with {new_value}')
-    
-    return existing_table
+
 
 # Function to find the cell containing a specific string
 def find_string_in_df(df, search_string):
@@ -159,6 +162,11 @@ for data_file in files:
     filter_IDs = filter_data_raw['Filter ID'].values
     analysis_IDs = [ids[:9] for ids in filter_IDs]
 
+    # Check the cartridge has exactly 8 filters
+    if len(filter_IDs) != 8:
+        logging.warning(f'{data_file} has {len(filter_IDs)} filters instead of 8. Skipped, file left in NEW_MTL.')
+        continue
+
     # Find barcodes
     filter_barcodes = filter_data_raw['MTL Filter ID'].values  
 
@@ -209,41 +217,23 @@ for data_file in files:
     if os.path.exists(mass_file): 
         
         existing_table = pd.read_csv(mass_file)
-            
-        # find filter IDs NOT in MTL mass file
-        newIDs_idx = np.where(~np.isin(filter_IDs, existing_table['FilterID']))[0]  # len should be either 8 or 0
-        
-        if len(newIDs_idx) == 0: # every filter is in mtl mass sheet
-            
-            # udpate number 
-            for ii in range(len(filter_IDs)):
-                # find index of filters in existing_table
-                idx_massfile = existing_table[existing_table['FilterID'] == filter_IDs[ii]].index[0]
 
-                existing_table = check_and_fill(existing_table, 'AnalysisID', idx_massfile, analysis_IDs[ii], filter_IDs[ii], replace_warning)
-                existing_table = check_and_fill(existing_table, 'Filter_Barcode', idx_massfile, filter_barcodes[ii], filter_IDs[ii], replace_warning)
-                existing_table = check_and_fill(existing_table, 'CartridgeID', idx_massfile, site_cartridgeIDs[ii], filter_IDs[ii], replace_warning)
-                existing_table = check_and_fill(existing_table, 'LotID', idx_massfile, site_lotIDs[ii], filter_IDs[ii], replace_warning)
+        # Update existing filters / add new ones, one filter at a time
+        update_cols = ['AnalysisID', 'Filter_Barcode', 'CartridgeID', 'LotID',
+                       'Preweigh_Date', 'Preweight_avg_mg', 'Preweight_std_ug', 'Preweight_NumReps']
+        if postweights_avail == 1:
+            update_cols += ['Postweigh_Date', 'Postweight_avg_mg', 'Postweight_std_ug',
+                            'Postweight_NumReps', 'Net_Weight_ug']
 
-                existing_table = check_and_fill(existing_table, 'Preweigh_Date', idx_massfile, preweigh_date[ii], filter_IDs[ii], replace_warning)
-                existing_table = check_and_fill(existing_table, 'Preweight_avg_mg', idx_massfile, preweight_avgs[ii], filter_IDs[ii], replace_warning)
-                existing_table = check_and_fill(existing_table, 'Preweight_std_ug', idx_massfile, preweight_stds[ii], filter_IDs[ii], replace_warning)
-                existing_table = check_and_fill(existing_table, 'Preweight_NumReps', idx_massfile, preweight_reps[ii], filter_IDs[ii], replace_warning)
-                
-                if postweights_avail == 1:
-                    existing_table = check_and_fill(existing_table, 'Postweigh_Date', idx_massfile, postweight_date[ii], filter_IDs[ii], replace_warning)
-                    existing_table = check_and_fill(existing_table, 'Postweight_avg_mg', idx_massfile, postweight_avgs[ii], filter_IDs[ii], replace_warning)
-                    existing_table = check_and_fill(existing_table, 'Postweight_std_ug', idx_massfile, postweight_stds[ii], filter_IDs[ii], replace_warning)
-                    existing_table = check_and_fill(existing_table, 'Postweight_NumReps', idx_massfile, postweight_reps[ii], filter_IDs[ii], replace_warning)
+        for ii, fid in enumerate(filter_IDs):
+            match = existing_table.index[existing_table['FilterID'] == fid]
+            if len(match) == 0:
+                existing_table = pd.concat([existing_table, newtable.iloc[[ii]]], ignore_index=True)
+                logging.info(f'{fid} added as new entry')
+                continue
+            for col in update_cols:
+                existing_table = update_if_changed(existing_table, col, match[0], newtable.at[ii, col], fid)
 
-                    existing_table = check_and_fill(existing_table, 'Net_Weight_ug', idx_massfile, netweight[ii], filter_IDs[ii], replace_warning)
-        
-        elif len(newIDs_idx) == 8:
-            existing_table = pd.concat([existing_table, newtable], ignore_index=True)
-            
-        else:
-            logging.info(f'Warning: {site_cartridgeIDs[0]} has less than 8 filters.\n')
-            
     else:
         existing_table = newtable
         logging.info(f'No MTL mass file exists for {site}. Creating new MTL mass file.\n')
